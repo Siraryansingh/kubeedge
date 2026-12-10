@@ -2,14 +2,19 @@ package cloudstream
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/emicklei/go-restful"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/kubeedge/kubeedge/pkg/stream"
 )
@@ -489,4 +494,156 @@ func TestSession_Serve(t *testing.T) {
 			assert.Equal(t, tt.expectedClosed, session.tunnelClosed)
 		})
 	}
+}
+
+type blockingWriteConn struct {
+	*mockAPIServerConnection
+	writeStarted chan struct{}
+	releaseWrite chan struct{}
+	once         sync.Once
+}
+
+func (b *blockingWriteConn) WriteToAPIServer(data []byte) (int, error) {
+	b.once.Do(func() { close(b.writeStarted) })
+	<-b.releaseWrite
+	return b.mockAPIServerConnection.WriteToAPIServer(data)
+}
+
+type blockingTunnel struct {
+	writeStarted chan struct{}
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	writeOnce    sync.Once
+}
+
+func (b *blockingTunnel) WriteMessage(_ *stream.Message) error {
+	b.writeOnce.Do(func() { close(b.writeStarted) })
+	<-b.closedCh
+	return fmt.Errorf("tunnel closed")
+}
+
+func (b *blockingTunnel) WriteControl(_ int, _ []byte, _ time.Time) error { return nil }
+
+func (b *blockingTunnel) Close() error {
+	b.closeOnce.Do(func() { close(b.closedCh) })
+	return nil
+}
+
+func (b *blockingTunnel) NextReader() (int, io.Reader, error) {
+	return 0, nil, fmt.Errorf("closed")
+}
+
+func TestSession_ProxyTunnelMessageToApiserverDoesNotHoldLockAcrossWrite(t *testing.T) {
+	blockedConn := &blockingWriteConn{
+		mockAPIServerConnection: newMockAPIServerConnection(),
+		writeStarted:            make(chan struct{}),
+		releaseWrite:            make(chan struct{}),
+	}
+	blockedConn.SetMessageID(1)
+
+	session := &Session{
+		sessionID: "test-session",
+		tunnel:    newMockTunnel(),
+		apiServerConn: map[uint64]APIServerConnection{
+			1: blockedConn,
+		},
+		apiConnlock: &sync.RWMutex{},
+	}
+
+	proxyDone := make(chan error, 1)
+	go func() {
+		proxyDone <- session.ProxyTunnelMessageToApiserver(&stream.Message{
+			MessageType: stream.MessageTypeData,
+			ConnectID:   1,
+			Data:        []byte("payload"),
+		})
+	}()
+
+	select {
+	case <-blockedConn.writeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WriteToAPIServer to start")
+	}
+
+	// While connection 1 is blocked writing to apiserver, another stream must be able
+	// to register and deregister on the same session without blocking on apiConnlock.
+	otherDone := make(chan struct{})
+	go func() {
+		defer close(otherDone)
+		added, err := session.AddAPIServerConnection(&StreamServer{}, newMockAPIServerConnection())
+		if err == nil {
+			session.DeleteAPIServerConnection(added)
+		}
+	}()
+
+	select {
+	case <-otherDone:
+	case <-time.After(2 * time.Second):
+		close(blockedConn.releaseWrite)
+		t.Fatal("AddAPIServerConnection/DeleteAPIServerConnection deadlocked while ProxyTunnelMessageToApiserver was writing")
+	}
+
+	close(blockedConn.releaseWrite)
+	require.NoError(t, <-proxyDone)
+}
+
+func TestSession_CloseUnblocksTunnelBeforeNotifyingConnections(t *testing.T) {
+	tun := &blockingTunnel{
+		writeStarted: make(chan struct{}),
+		closedCh:     make(chan struct{}),
+	}
+	session := &Session{
+		sessionID:     "test-session",
+		tunnel:        tun,
+		apiServerConn: make(map[uint64]APIServerConnection),
+		apiConnlock:   &sync.RWMutex{},
+	}
+
+	req := &http.Request{
+		URL:    &url.URL{Path: "/api/v1/namespaces/default/pods/p/log"},
+		Header: make(http.Header),
+	}
+	logConn, err := session.AddAPIServerConnection(&StreamServer{}, &ContainerLogsConnection{
+		r:            &restful.Request{Request: req.WithContext(context.Background())},
+		flush:        &MockWriter{},
+		session:      session,
+		ctx:          context.Background(),
+		edgePeerStop: make(chan struct{}, 2),
+		closeChan:    make(chan bool),
+	})
+	require.NoError(t, err)
+
+	serveDone := make(chan error, 1)
+	go func() {
+		defer session.DeleteAPIServerConnection(logConn)
+		serveDone <- logConn.Serve()
+	}()
+
+	select {
+	case <-tun.writeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SendConnection WriteToTunnel")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		session.Close()
+		session.Close() // Verify Close is idempotent.
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Session.Close deadlocked while connection was blocked in WriteToTunnel")
+	}
+
+	select {
+	case err := <-serveDone:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("logConnection.Serve did not exit after Session.Close")
+	}
+
+	assert.True(t, session.tunnelClosed)
 }
