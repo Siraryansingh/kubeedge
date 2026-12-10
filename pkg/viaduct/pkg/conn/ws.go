@@ -246,6 +246,8 @@ func (conn *WSConnection) SetReadDeadline(t time.Time) error {
 }
 
 func (conn *WSConnection) SetWriteDeadline(t time.Time) error {
+	conn.locker.Lock()
+	defer conn.locker.Unlock()
 	conn.WriteDeadline = t
 	return conn.wsConn.SetWriteDeadline(t)
 }
@@ -260,19 +262,20 @@ func (conn *WSConnection) Write(raw []byte) (int, error) {
 
 func (conn *WSConnection) WriteMessageAsync(msg *model.Message) error {
 	lane := lane.NewLane(api.ProtocolTypeWS, conn.wsConn)
-	_ = lane.SetWriteDeadline(conn.WriteDeadline)
 	msg.Header.Sync = false
 	conn.locker.Lock()
 	defer conn.locker.Unlock()
+	_ = lane.SetWriteDeadline(conn.WriteDeadline)
 	return lane.WriteMessage(msg)
 }
 
 func (conn *WSConnection) WriteMessageSync(msg *model.Message) (*model.Message, error) {
 	lane := lane.NewLane(api.ProtocolTypeWS, conn.wsConn)
 	// send msg
-	_ = lane.SetWriteDeadline(conn.WriteDeadline)
 	msg.Header.Sync = true
 	conn.locker.Lock()
+	writeDeadline := conn.WriteDeadline
+	_ = lane.SetWriteDeadline(writeDeadline)
 	err := lane.WriteMessage(msg)
 	conn.locker.Unlock()
 	if err != nil {
@@ -280,7 +283,7 @@ func (conn *WSConnection) WriteMessageSync(msg *model.Message) (*model.Message, 
 		return nil, err
 	}
 	//receive response
-	response, err := conn.syncKeeper.WaitResponse(msg, conn.WriteDeadline)
+	response, err := conn.syncKeeper.WaitResponse(msg, writeDeadline)
 	return &response, err
 }
 

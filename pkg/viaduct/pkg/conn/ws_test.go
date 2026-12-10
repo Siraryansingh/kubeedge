@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -498,4 +499,69 @@ func TestCloseWhileDeliveringDoesNotPanic(t *testing.T) {
 		close(stop)
 		_ = serverConn.Close()
 	}
+}
+
+// TestConcurrentSetWriteDeadlineAndWriteMessageNoRace verifies under -race that
+// concurrent SetWriteDeadline, WriteMessageAsync, and WriteMessageSync calls
+// serialize WriteDeadline and gorilla/websocket writeDeadline access under conn.locker.
+func TestConcurrentSetWriteDeadlineAndWriteMessageNoRace(t *testing.T) {
+	serverConn, clientConn := wsTestPair(t)
+	conn := NewWSConn(&ConnectionOptions{
+		ConnType: api.ProtocolTypeWS,
+		ConnUse:  api.UseTypeMessage,
+		Base:     clientConn,
+		State:    &ConnectionState{State: api.StatConnected},
+	})
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	go conn.handleMessage()
+	defer conn.Close()
+
+	// Drain client messages and answer sync requests so WriteMessageSync returns immediately.
+	doneReading := make(chan struct{})
+	go func() {
+		defer close(doneReading)
+		l := lane.NewLane(api.ProtocolTypeWS, serverConn)
+		var m model.Message
+		for {
+			if err := l.ReadMessage(&m); err != nil {
+				return
+			}
+			if m.IsSync() {
+				resp := m.NewRespByMessage(&m, "ok")
+				if err := l.WriteMessage(resp); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				if id%2 == 0 {
+					_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				}
+				msg := model.NewMessage("").BuildRouter("edge", "hub", "res", "op").FillBody("payload")
+				if id == 3 && i%5 == 0 {
+					if _, err := conn.WriteMessageSync(msg); err != nil {
+						t.Errorf("WriteMessageSync failed: %v", err)
+						return
+					}
+					continue
+				}
+				if err := conn.WriteMessageAsync(msg); err != nil {
+					t.Errorf("WriteMessageAsync failed: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	_ = clientConn.Close()
+	_ = serverConn.Close()
+	<-doneReading
 }
